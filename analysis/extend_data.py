@@ -16,21 +16,17 @@ DAYS = 365
 INTERVAL = '5m'
 MS = 300_000
 
-def fetch(symbol):
-    cache = os.path.join(CACHE, f'{symbol}_{INTERVAL}.json')
-    if os.path.exists(cache):
-        return len(json.load(open(cache)))
-    end = int(time.time() * 1000)
-    start = end - DAYS * 86_400_000
-    out, cur = [], start
-    while cur < end:
-        url = f'{BASE}?symbol={symbol}&interval={INTERVAL}&startTime={cur}&limit=1000'
+def fetch_chunk(symbol, start_ms, end_ms):
+    """Качает бары [start_ms, end_ms) одним потоком запросов по 1000."""
+    out, cur = [], start_ms
+    while cur < end_ms:
+        url = f'{BASE}?symbol={symbol}&interval={INTERVAL}&startTime={cur}&endTime={end_ms - 1}&limit=1000'
         for i in range(6):
             try:
                 with urllib.request.urlopen(url, timeout=20) as r:
                     batch = json.load(r)
                 break
-            except Exception as e:
+            except Exception:
                 if i == 5: raise
                 time.sleep(2 * (i + 1))
         if not batch:
@@ -40,9 +36,31 @@ def fetch(symbol):
         if len(batch) < 1000:
             break
         time.sleep(0.05)
-    out = [k for k in out if k[6] <= end]
-    json.dump(out, open(cache, 'w'))
-    return len(out)
+    return out
+
+def fetch(symbol):
+    cache = os.path.join(CACHE, f'{symbol}_{INTERVAL}.json')
+    if os.path.exists(cache):
+        return len(json.load(open(cache)))
+    end = int(time.time() * 1000)
+    start = end - DAYS * 86_400_000
+    # 12 чанков по ~30 дней — параллельно
+    chunk = (end - start) // 12 + 1
+    jobs = [(start + i * chunk, min(start + (i + 1) * chunk, end)) for i in range(12)]
+    out = []
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(max_workers=12) as ex:
+        for part in ex.map(lambda ab: fetch_chunk(symbol, *ab), jobs):
+            out.extend(part)
+    out.sort(key=lambda k: k[0])
+    # дедуп по open_time
+    seen, dedup = set(), []
+    for k in out:
+        if k[0] in seen: continue
+        seen.add(k[0]); dedup.append(k)
+    dedup = [k for k in dedup if k[6] <= end]
+    json.dump(dedup, open(cache, 'w'))
+    return len(dedup)
 
 if __name__ == '__main__':
     for p in PAIRS:
